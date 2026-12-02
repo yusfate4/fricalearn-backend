@@ -97,7 +97,32 @@ class ExternalLessonController extends Controller
             'success'  => true,
             'lesson'   => $lesson,
             'progress' => $progress,
+            'next_lesson_id' => $this->nextLessonId((int) $id),
         ]);
+    }
+
+    /**
+     * Next lesson in the subject's global order (topic order, then lesson order).
+     * Returns null when this is the last lesson.
+     */
+    private function nextLessonId(int $lessonId): ?int
+    {
+        $subjectId = DB::table('external_lessons as l')
+            ->join('external_topics as t', 't.id', '=', 'l.topic_id')
+            ->where('l.id', $lessonId)
+            ->value('t.subject_id');
+        if (!$subjectId) return null;
+
+        $ids = ExternalLesson::join('external_topics', 'external_lessons.topic_id', '=', 'external_topics.id')
+            ->where('external_topics.subject_id', $subjectId)
+            ->orderBy('external_topics.order_index', 'asc')
+            ->orderBy('external_lessons.order_index', 'asc')
+            ->pluck('external_lessons.id')
+            ->map(fn($v) => (int) $v)
+            ->toArray();
+
+        $idx = array_search($lessonId, $ids, true);
+        return ($idx !== false && isset($ids[$idx + 1])) ? $ids[$idx + 1] : null;
     }
 
     private function needsOakContent(ExternalLesson $lesson): bool
@@ -264,7 +289,11 @@ class ExternalLessonController extends Controller
             ['user_id' => $studentId, 'lesson_id' => $id],
             $updateData
         );
-        return response()->json(['success' => true, 'progress' => $progress]);
+        return response()->json([
+            'success'        => true,
+            'progress'       => $progress,
+            'next_lesson_id' => $this->nextLessonId((int) $id),
+        ]);
     }
 
     // =========================================================

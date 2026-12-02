@@ -160,19 +160,26 @@ class ExternalSubjectController extends Controller
             // topic has never been started (no progress record at all).
             // Students can read any lesson they've unlocked, but must pass
             // the quiz (score ≥ 70%) before the NEXT lesson unlocks.
+            // FIX: lessons are locked in ONE sequence across all topics (same
+            // order the "Next Lesson" button uses). A lesson unlocks only when
+            // the previous lesson is COMPLETED (exit quiz passed, or — for
+            // lessons that have no exit quiz — the student pressed "Complete
+            // lesson"). Merely opening a lesson no longer unlocks the next one.
+            $prevProgress = null;
+            $isFirst = true;
             foreach ($subject->topics as $topic) {
-                $prevCompleted = true; // first lesson is always unlocked
-                foreach ($topic->lessons as $i => $lesson) {
-                    if ($i === 0) {
-                        $lesson->is_locked = false;
+                $sortedLessons = $topic->lessons->sortBy('order_index')->values();
+                $topic->setRelation('lessons', $sortedLessons);
+                foreach ($topic->lessons as $lesson) {
+                    if ($isFirst) {
+                        $lesson->is_locked        = false;
+                        $lesson->prev_quiz_passed = true;
+                        $isFirst = false;
                     } else {
-                        $prevLesson    = $topic->lessons[$i - 1];
-                        $prevProgress  = $prevLesson->userProgress->first();
-                        // Locked if previous lesson has never been opened
-                        $lesson->is_locked = !$prevProgress;
-                        // Locked for quiz (next level) if prev quiz score < 70
+                        $lesson->is_locked = !($prevProgress && $prevProgress->status === 'completed');
                         $lesson->prev_quiz_passed = $prevProgress && $prevProgress->quiz_score >= 70;
                     }
+                    $prevProgress = $lesson->userProgress->first();
                 }
             }
 
