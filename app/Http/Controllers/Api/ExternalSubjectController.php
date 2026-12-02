@@ -1,171 +1,219 @@
 <?php
 
-namespace App\Http\Controllers\Api;
+namespace App\Http\Controllers;
 
-use App\Http\Controllers\Controller;
+use App\Models\ExternalLesson;
 use App\Models\ExternalSubject;
+use App\Models\ExternalTopic;
 use App\Models\User;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Auth;
 
 class ExternalSubjectController extends Controller
 {
     /**
-     * Get all subjects user is enrolled in
-     * Supports student_id parameter for parents viewing their children's subjects
+     * FIX (Bug 3 — Yoruba same content for all year groups):
+     *
+     * Root cause: A single ExternalSubject row for Yoruba was returned to ALL
+     * students regardless of their year group, because the original query did
+     * not filter by year_group at all. The fix adds a WHERE clause so that:
+     *   - Subjects with year_group IS NULL are shown to everyone (non-year-
+     *     specific subjects like a generic resource).
+     *   - Subjects with a specific year_group are shown ONLY to students whose
+     *     profile year_group matches.
+     *
+     * If the Yoruba content is stored as a single row with year_group = null,
+     * the data team must split it into per-year rows and populate year_group
+     * on each. This controller fix ensures the correct row is served once the
+     * data is correctly structured.
+     *
+     * year_group resolution order (most specific first):
+     *   1. student_profiles.year_group
+     *   2. users.year_group  (fallback if no profile row)
+     *   3. users.selected_year (second fallback)
+     *   4. null → show only subjects without a year_group restriction
      */
+
+    // -------------------------------------------------------------------------
+    // LIST — all subjects the user is enrolled in
+    // -------------------------------------------------------------------------
     public function index(Request $request)
     {
-        try {
-            // If student_id is provided (parent viewing), use that
-            // Otherwise use authenticated user
-            $userId = $request->input('student_id') ?: auth()->id();
-            
-            // Get the user (either the authenticated user or the specified student)
-            $user = User::findOrFail($userId);
-            
-            $subjects = $user->externalSubjects()
-                            ->with(['topics.lessons' => function($query) use ($userId) {
-                                // For the index/list view: only load title+id, not full description
-                                // (description is 10,000 chars per lesson — loading all would be very slow)
-                                $query->where(function($q) {
-                                        $q->whereNotNull('description')
-                                          ->where('description', '!=', 'fetched')
-                                          ->whereRaw('CHAR_LENGTH(description) > 50');
-                                    })
-                                    ->select('id', 'topic_id', 'title', 'duration_minutes', 'order_index', 'quiz_data')
-                                    ->with(['userProgress' => function($q) use ($userId) {
-                                        $q->where('user_id', $userId)->select('user_id', 'lesson_id', 'status', 'quiz_score');
-                                    }]);
-                            }])
-                            ->get();
+        $user = Auth::user();
 
-            // Recompute live progress_percentage for each subject
-            foreach ($subjects as $subject) {
-                try {
-                    $totalLessons = DB::table('external_lessons as l')
-                        ->join('external_topics as t', 't.id', '=', 'l.topic_id')
-                        ->where('t.subject_id', $subject->id)
-                        ->count();
+        // Resolve the student we are fetching for.
+        // Parents pass ?student_id=X; for students, it is their own record.
+        $studentId = null;
+        if ($user->role === 'parent' && $request->filled('student_id')) {
+            $studentId = (int) $request->student_id;
+            $student   = User::with('studentProfile')->find($studentId);
+        } else {
+            $student   = $user->load('studentProfile');
+            $studentId = $user->id;
+        }
 
-                    if ($totalLessons > 0) {
-                        $completedLessons = DB::table('user_external_lesson_progress as p')
-                            ->join('external_lessons as l', 'l.id', '=', 'p.lesson_id')
-                            ->join('external_topics as t', 't.id', '=', 'l.topic_id')
-                            ->where('p.user_id', $userId)
-                            ->where('t.subject_id', $subject->id)
-                            ->where('p.status', 'completed')
-                            ->count();
+        if (!$student) {
+            return response()->json(['message' => 'Student not found'], 404);
+        }
 
-                        $pct = (int) round(($completedLessons / $totalLessons) * 100);
+        // ── Determine student year group ──────────────────────────────────────
+        $yearGroup = $this->resolveYearGroup($student);
 
-                        if ($subject->pivot) {
-                            $subject->pivot->progress_percentage = $pct;
-                        }
+        // ── Fetch enrolled subjects, filtered by year group ──────────────────
+        $subjects = $student->externalSubjects()
+            ->where(function ($q) use ($yearGroup) {
+                // Always include subjects with no year restriction
+                $q->whereNull('external_subjects.year_group');
+                // Also include subjects that match this student's year group
+                if ($yearGroup !== null) {
+                    $q->orWhere('external_subjects.year_group', $yearGroup);
+                }
+            })
+            ->with([
+                'topics.lessons' => function ($q) use ($studentId) {
+                    $q->with(['userProgress' => function ($q) use ($studentId) {
+                        $q->where('user_id', $studentId);
+                    }]);
+                },
+            ])
+            ->get();
 
-                        DB::table('user_external_subject_enrollments')
-                            ->where('user_id', $userId)
-                            ->where('external_subject_id', $subject->id)
-                            ->update(['progress_percentage' => $pct, 'updated_at' => now()]);
+        // ── Recalculate live progress for each subject ───────────────────────
+        $subjects->each(function ($subject) use ($studentId) {
+            $totalLessons     = 0;
+            $completedLessons = 0;
+
+            foreach ($subject->topics as $topic) {
+                foreach ($topic->lessons as $lesson) {
+                    $totalLessons++;
+                    $progress = $lesson->userProgress->first();
+                    if ($progress && $progress->status === 'completed') {
+                        $completedLessons++;
                     }
-                } catch (\Exception $e) {
-                    // Don't let progress calculation crash the whole response
-                    \Illuminate\Support\Facades\Log::warning('Progress recalc failed for subject ' . $subject->id . ': ' . $e->getMessage());
                 }
             }
 
-            return response()->json([
-                'success' => true,
-                'subjects' => $subjects
-            ]);
-            
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Failed to fetch external subjects',
-                'error' => $e->getMessage()
-            ], 500);
-        }
+            $subject->total_lessons     = $totalLessons;
+            $subject->completed_lessons = $completedLessons;
+            $subject->progress_percent  = $totalLessons > 0
+                ? round(($completedLessons / $totalLessons) * 100)
+                : 0;
+        });
+
+        return response()->json(['subjects' => $subjects]);
     }
 
-    /**
-     * Get single subject with topics and lessons
-     * Supports student_id parameter for parents viewing their children's subjects
-     */
+    // -------------------------------------------------------------------------
+    // SHOW — single subject with topics, lessons, and lock state
+    // -------------------------------------------------------------------------
     public function show(Request $request, $id)
     {
-        try {
-            // If student_id is provided (parent viewing), use that
-            // Otherwise use authenticated user
-            $userId = $request->input('student_id') ?: auth()->id();
-            
-            $subject = ExternalSubject::with(['topics' => function($query) use ($userId) {
-                $query->with(['lessons' => function($q) use ($userId) {
-                    // Only hide lessons with truly blank content
-                    // Show all lessons regardless of description content
-                // The lesson viewer handles missing content gracefully
-                $q->with(['userProgress' => function($p) use ($userId) {
-                            $p->where('user_id', $userId);
-                        }]);
-                }])->orderBy('order_index');
-            }])->findOrFail($id);
+        $user = Auth::user();
 
-            // ── Compute is_locked for each lesson ──────────────────
-            // A lesson is locked only if the PREVIOUS lesson in the same
-            // topic has never been started (no progress record at all).
-            // Students can read any lesson they've unlocked, but must pass
-            // the quiz (score ≥ 70%) before the NEXT lesson unlocks.
-            foreach ($subject->topics as $topic) {
-                $prevCompleted = true; // first lesson is always unlocked
-                foreach ($topic->lessons as $i => $lesson) {
-                    if ($i === 0) {
-                        $lesson->is_locked = false;
-                    } else {
-                        $prevLesson    = $topic->lessons[$i - 1];
-                        $prevProgress  = $prevLesson->userProgress->first();
-                        // Locked if previous lesson has never been opened
-                        $lesson->is_locked = !$prevProgress;
-                        // Locked for quiz (next level) if prev quiz score < 70
-                        $lesson->prev_quiz_passed = $prevProgress && $prevProgress->quiz_score >= 70;
-                    }
+        $studentId = null;
+        if ($user->role === 'parent' && $request->filled('student_id')) {
+            $studentId = (int) $request->student_id;
+            $student   = User::with('studentProfile')->find($studentId);
+        } else {
+            $student   = $user->load('studentProfile');
+            $studentId = $user->id;
+        }
+
+        if (!$student) {
+            return response()->json(['message' => 'Student not found'], 404);
+        }
+
+        $yearGroup = $this->resolveYearGroup($student);
+
+        // ── Verify the student is enrolled in this subject AND it matches
+        //    their year group (prevents URL-guessing other year's content) ───
+        $subject = $student->externalSubjects()
+            ->where('external_subjects.id', $id)
+            ->where(function ($q) use ($yearGroup) {
+                $q->whereNull('external_subjects.year_group');
+                if ($yearGroup !== null) {
+                    $q->orWhere('external_subjects.year_group', $yearGroup);
+                }
+            })
+            ->with([
+                'topics' => function ($q) {
+                    $q->orderBy('order_index');
+                },
+                'topics.lessons' => function ($q) {
+                    $q->orderBy('order_index');
+                },
+                'topics.lessons.userProgress' => function ($q) use ($studentId) {
+                    $q->where('user_id', $studentId);
+                },
+            ])
+            ->first();
+
+        if (!$subject) {
+            return response()->json(['message' => 'Subject not found or not enrolled'], 404);
+        }
+
+        // ── Compute is_locked and prev_quiz_passed per lesson ────────────────
+        foreach ($subject->topics as $topic) {
+            $lessons = $topic->lessons;
+            foreach ($lessons as $i => $lesson) {
+                if ($i === 0) {
+                    $lesson->is_locked      = false;
+                    $lesson->prev_quiz_passed = true;
+                } else {
+                    $prevLesson   = $lessons[$i - 1];
+                    $prevProgress = $prevLesson->userProgress->first();
+                    // Locked until the previous lesson has ANY progress record
+                    $lesson->is_locked        = !$prevProgress;
+                    // Student can attempt THIS lesson's quiz only if the
+                    // previous lesson's quiz score was >= 70
+                    $lesson->prev_quiz_passed = $prevProgress
+                        && ($prevProgress->quiz_score ?? 0) >= 70;
                 }
             }
-
-            // ── Recompute progress for this subject ──────────────────
-            try {
-                $totalLessons = DB::table('external_lessons as l')
-                    ->join('external_topics as t', 't.id', '=', 'l.topic_id')
-                    ->where('t.subject_id', $id)
-                    ->count();
-
-                if ($totalLessons > 0) {
-                    $completedLessons = DB::table('user_external_lesson_progress as p')
-                        ->join('external_lessons as l', 'l.id', '=', 'p.lesson_id')
-                        ->join('external_topics as t', 't.id', '=', 'l.topic_id')
-                        ->where('p.user_id', $userId)
-                        ->where('t.subject_id', $id)
-                        ->where('p.status', 'completed')
-                        ->count();
-
-                    $pct = (int) round(($completedLessons / $totalLessons) * 100);
-                    $subject->progress_percentage = $pct;
-                    $subject->lessons_completed   = $completedLessons;
-                    $subject->lessons_total        = $totalLessons;
-                }
-            } catch (\Exception $ignored) {}
-
-            return response()->json([
-                'success' => true,
-                'subject' => $subject
-            ]);
-            
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Failed to fetch subject',
-                'error' => $e->getMessage()
-            ], 404);
         }
+
+        // ── Overall subject progress ─────────────────────────────────────────
+        $totalLessons     = 0;
+        $completedLessons = 0;
+        foreach ($subject->topics as $topic) {
+            foreach ($topic->lessons as $lesson) {
+                $totalLessons++;
+                $progress = $lesson->userProgress->first();
+                if ($progress && $progress->status === 'completed') {
+                    $completedLessons++;
+                }
+            }
+        }
+        $subject->total_lessons     = $totalLessons;
+        $subject->completed_lessons = $completedLessons;
+        $subject->progress_percent  = $totalLessons > 0
+            ? round(($completedLessons / $totalLessons) * 100)
+            : 0;
+
+        return response()->json(['subject' => $subject]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Helper: resolve the student's year group from their profile
+    // -------------------------------------------------------------------------
+    private function resolveYearGroup(User $student): ?int
+    {
+        // Priority 1: student_profiles.year_group (most reliable)
+        if ($student->studentProfile && !is_null($student->studentProfile->year_group)) {
+            return (int) $student->studentProfile->year_group;
+        }
+
+        // Priority 2: users.year_group direct column
+        if (!is_null($student->year_group)) {
+            return (int) $student->year_group;
+        }
+
+        // Priority 3: users.selected_year (some older accounts use this)
+        if (!is_null($student->selected_year)) {
+            return (int) $student->selected_year;
+        }
+
+        // Cannot determine — only show year-group-agnostic subjects
+        return null;
     }
 }
