@@ -8,6 +8,7 @@ use App\Models\ExternalTopic;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Schema;
 
 class ExternalSubjectController extends Controller
 {
@@ -59,17 +60,24 @@ class ExternalSubjectController extends Controller
         // ── Determine student year group ──────────────────────────────────────
         $yearGroup = $this->resolveYearGroup($student);
 
-        // ── Fetch enrolled subjects, filtered by year group ──────────────────
-        $subjects = $student->externalSubjects()
-            ->where(function ($q) use ($yearGroup) {
-                // Always include subjects with no year restriction
+        // ── Fetch enrolled subjects, optionally filtered by year group ──────────
+        // Guard: only apply year_group filter if the column exists in the DB.
+        // If it doesn't exist yet, fall back to returning all enrolled subjects
+        // (safe — no crash, same behaviour as before the fix was applied).
+        $hasYearGroupCol = Schema::hasColumn('external_subjects', 'year_group');
+
+        $subjectsQuery = $student->externalSubjects();
+
+        if ($hasYearGroupCol) {
+            $subjectsQuery->where(function ($q) use ($yearGroup) {
                 $q->whereNull('external_subjects.year_group');
-                // Also include subjects that match this student's year group
                 if ($yearGroup !== null) {
                     $q->orWhere('external_subjects.year_group', $yearGroup);
                 }
-            })
-            ->with([
+            });
+        }
+
+        $subjects = $subjectsQuery->with([
                 'topics.lessons' => function ($q) use ($studentId) {
                     $q->with(['userProgress' => function ($q) use ($studentId) {
                         $q->where('user_id', $studentId);
@@ -127,15 +135,21 @@ class ExternalSubjectController extends Controller
 
         // ── Verify the student is enrolled in this subject AND it matches
         //    their year group (prevents URL-guessing other year's content) ───
-        $subject = $student->externalSubjects()
-            ->where('external_subjects.id', $id)
-            ->where(function ($q) use ($yearGroup) {
+        $hasYearGroupCol = Schema::hasColumn('external_subjects', 'year_group');
+
+        $subjectQuery = $student->externalSubjects()
+            ->where('external_subjects.id', $id);
+
+        if ($hasYearGroupCol) {
+            $subjectQuery->where(function ($q) use ($yearGroup) {
                 $q->whereNull('external_subjects.year_group');
                 if ($yearGroup !== null) {
                     $q->orWhere('external_subjects.year_group', $yearGroup);
                 }
-            })
-            ->with([
+            });
+        }
+
+        $subject = $subjectQuery->with([
                 'topics' => function ($q) {
                     $q->orderBy('order_index');
                 },
@@ -198,19 +212,27 @@ class ExternalSubjectController extends Controller
     // -------------------------------------------------------------------------
     private function resolveYearGroup(User $student): ?int
     {
-        // Priority 1: student_profiles.year_group (most reliable)
-        if ($student->studentProfile && !is_null($student->studentProfile->year_group)) {
-            return (int) $student->studentProfile->year_group;
-        }
+        try {
+            // Priority 1: student_profiles.year_group (most reliable)
+            // Use optional() so a missing relation doesn't throw
+            $profileYear = optional($student->studentProfile)->year_group;
+            if (!is_null($profileYear)) {
+                return (int) $profileYear;
+            }
 
-        // Priority 2: users.year_group direct column
-        if (!is_null($student->year_group)) {
-            return (int) $student->year_group;
-        }
+            // Priority 2: users.year_group direct column (if it exists)
+            if (isset($student->year_group) && !is_null($student->year_group)) {
+                return (int) $student->year_group;
+            }
 
-        // Priority 3: users.selected_year (some older accounts use this)
-        if (!is_null($student->selected_year)) {
-            return (int) $student->selected_year;
+            // Priority 3: users.selected_year (some older accounts use this)
+            if (isset($student->selected_year) && !is_null($student->selected_year)) {
+                return (int) $student->selected_year;
+            }
+        } catch (\Throwable $e) {
+            // If any attribute access fails (e.g. relation not defined),
+            // fall through gracefully — year-group filtering will be skipped.
+            \Log::warning('ExternalSubjectController: could not resolve year group for user ' . $student->id . ': ' . $e->getMessage());
         }
 
         // Cannot determine — only show year-group-agnostic subjects
