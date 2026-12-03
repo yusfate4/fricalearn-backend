@@ -104,9 +104,11 @@ Route::post('/contact', [AuthController::class, 'handleContactForm'])->middlewar
 Route::get('/ai/active-schedule', [AdminScheduleController::class, 'getActiveSchedule']);
 
 Route::prefix('auth')->group(function () {
-    // ── Register: bot blocker + max 5 signups per IP per HOUR ──
+    // ── Register: bot blocker + max 10 attempts per IP per 10 minutes ──
+    // (Not stricter: Nigerian mobile networks put many people behind one IP,
+    //  and typos count as attempts. The bot blocker + Turnstile do the real work.)
     Route::post('/register', [AuthController::class, 'register'])
-        ->middleware([BlockSignupBots::class, 'throttle:5,60']);
+        ->middleware([BlockSignupBots::class, 'throttle:10,10']);
 
     // ── Login: max 10 attempts per IP per minute (slows password guessing) ──
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
