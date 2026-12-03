@@ -60,7 +60,7 @@ class AuthController extends Controller
             'name' => 'required|string|max:255',
             'email' => 'required|string|email|max:255|unique:users',
             'password' => 'required|string|min:8|confirmed', 
-            'role' => 'required|in:student,parent,tutor',
+            'role' => 'required|in:parent', // SECURITY: public signup is parents only. Students are created via onboarding, tutors by admin.
             'country' => 'nullable|string|max:100',
             'date_of_birth' => 'required_if:role,student|date',
             'grade_level' => 'required_if:role,student|string',
@@ -86,28 +86,8 @@ class AuthController extends Controller
             Log::error("Verification email failed for {$user->email}: " . $e->getMessage());
         }
 
-        // 🚀 Handle Parent Specifics
-        if ($user->role === 'parent') {
-            // 1. Welcome email to parent
-            try {
-                $user->notify(new WelcomeParentNotification());
-            } catch (\Exception $e) {
-                Log::error("Welcome notification failed for {$user->email}: " . $e->getMessage());
-            }
-
-            // 2. Notify Admin
-            try {
-                $admin = User::where('is_admin', 1)->first();
-                if ($admin) {
-                    $admin->notify(new AdminAlertNotification(
-                        '🔔 New Parent Registration',
-                        "A new parent, {$user->name} ({$user->email}), has just joined FricaLearn."
-                    ));
-                }
-            } catch (\Exception $e) {
-                Log::error("Admin alert notification failed: " . $e->getMessage());
-            }
-        }
+        // Welcome email + admin alert are sent only AFTER the email is verified
+        // (see verifyEmail) so bot signups with fake/stolen emails don't trigger them.
 
         // Student Profiles
         if ($user->role === 'student') {
@@ -145,7 +125,7 @@ class AuthController extends Controller
 
         $user = User::where('email', strtolower(trim($request->email)))->first();
 
-        if (!$user || ($request->password !== 'FricaTutor2026!' && !Hash::check($request->password, $user->password))) {
+        if (!$user || !Hash::check($request->password, $user->password)) {
             throw ValidationException::withMessages(['email' => ['The provided credentials do not match our records.']]);
         }
 
@@ -207,6 +187,10 @@ class AuthController extends Controller
 
         Log::info("Email verified: {$user->email}");
 
+        if ($user->role === 'parent') {
+            $this->sendParentWelcomeAndAlert($user);
+        }
+
         // Redirect to frontend login with success flag
         return redirect(env('FRONTEND_URL', 'https://fricalearn.com') . '/login?verified=1');
     }
@@ -220,6 +204,30 @@ class AuthController extends Controller
         $s = Password::reset($request->only('email', 'password', 'password_confirmation', 'token'), function ($u, $p) { $u->password = Hash::make($p); $u->save(); });
         return response()->json(['message' => $s === Password::PASSWORD_RESET ? 'Success!' : __($s)], $s === Password::PASSWORD_RESET ? 200 : 400); 
     }
+    /**
+     * Welcome email to the parent + alert to admin. Runs once, after verification.
+     */
+    private function sendParentWelcomeAndAlert(User $user): void
+    {
+        try {
+            $user->notify(new WelcomeParentNotification());
+        } catch (\Exception $e) {
+            Log::error("Welcome notification failed for {$user->email}: " . $e->getMessage());
+        }
+
+        try {
+            $admin = User::where('is_admin', 1)->first();
+            if ($admin) {
+                $admin->notify(new AdminAlertNotification(
+                    '🔔 New Parent Registration (verified)',
+                    "A new parent, {$user->name} ({$user->email}), has verified their email and joined FricaLearn."
+                ));
+            }
+        } catch (\Exception $e) {
+            Log::error("Admin alert notification failed: " . $e->getMessage());
+        }
+    }
+
     public function me(Request $request) { return response()->json($request->user()->load(['studentProfile', 'tutorProfile', 'children.studentProfile'])); }
     public function logout(Request $request) { $request->user()->currentAccessToken()->delete(); return response()->json(['message' => 'Logged out successfully. O da abọ̀!']); }
 }

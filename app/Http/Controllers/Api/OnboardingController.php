@@ -192,6 +192,21 @@ class OnboardingController extends Controller
             ]);
         }
 
+        // SECURITY: the parent must be the logged-in user (admins may act for any parent).
+        // Previously parent_id came straight from the request, so anyone could attach
+        // children (and trigger emails) to any parent account.
+        $authUser = auth('sanctum')->user();
+        if (!$authUser) {
+            return response()->json(['success' => false, 'message' => 'Please log in to enrol a child.'], 401);
+        }
+        $isAdmin = $authUser->role === 'admin' || (int) ($authUser->is_admin ?? 0) === 1;
+        if (!$isAdmin) {
+            if ($authUser->role !== 'parent') {
+                return response()->json(['success' => false, 'message' => 'Only parents can enrol a child.'], 403);
+            }
+            $request->merge(['parent_id' => $authUser->id]);
+        }
+
         $validated = $request->validate([
             'parent_id'        => 'required|exists:users,id',
             'child_name'       => 'required|string|max:255',

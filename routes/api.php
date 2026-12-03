@@ -28,39 +28,24 @@ use App\Http\Controllers\Api\OnboardingController;
 use App\Http\Controllers\Api\MonthlyReportController;
 use App\Http\Controllers\Api\ChildProgressController;
 use App\Http\Controllers\Api\OakCurriculumController;
+use App\Http\Middleware\BlockSignupBots;
 
 
-// 🔍 RECEIPT UPLOAD DIAGNOSTIC — POST a test file to this route
-// curl -X POST https://api.fricalearn.com/api/upload-test-7788 -F "file=@/path/to/image.png"
-Route::post('/upload-test-7788', function (\Illuminate\Http\Request $request) {
-    $info = [
-        'php_upload_max'     => ini_get('upload_max_filesize'),
-        'php_post_max'       => ini_get('post_max_size'),
-        'php_tmp_dir'        => ini_get('upload_tmp_dir') ?: sys_get_temp_dir(),
-        'tmp_dir_writable'   => is_writable(ini_get('upload_tmp_dir') ?: sys_get_temp_dir()),
-        'storage_writable'   => is_writable(storage_path('app/public/receipts')),
-        'has_file'           => $request->hasFile('file'),
-    ];
-    if ($request->hasFile('file')) {
-        $file = $request->file('file');
-        $info['file_valid']   = $file->isValid();
-        $info['file_error']   = $file->getError();
-        $info['file_size']    = $file->getSize();
-        $info['file_mime']    = $file->getMimeType();
-        try {
-            $path = $file->storeAs('receipts', 'test_upload_' . time() . '.' . $file->getClientOriginalExtension(), 'public');
-            $info['stored_path']   = $path;
-            $info['file_exists']   = \Illuminate\Support\Facades\Storage::disk('public')->exists($path);
-            $info['public_url']    = asset('storage/' . $path);
-        } catch (\Exception $e) {
-            $info['store_error'] = $e->getMessage();
-        }
-    }
-    return response()->json($info);
-});
-
+// ─────────────────────────────────────────────────────────────────────────
+// 🔧 MAINTENANCE TOOLS — locked with a secret key from .env
+//
+// SECURITY: these used to be open to anyone on the internet. The old
+// upload-test route let anyone upload ANY file (including a .php script) into
+// public storage, and force-migrate let anyone run migrations.
+//   - upload-test: removed.
+//   - force-migrate / storage-link: now require ?key=<MAINTENANCE_KEY>.
+//     Add MAINTENANCE_KEY=<long random string> to the server .env.
+//     If MAINTENANCE_KEY is not set, both routes return 404.
+//   Usage: https://api.fricalearn.com/api/force-migrate-7788?key=YOUR_KEY
+// ─────────────────────────────────────────────────────────────────────────
 // 🚀 THE YUSUF MIGRATION TOOL
-Route::get('/force-migrate-7788', function () {
+Route::get('/force-migrate-7788', function (Request $request) {
+    abort_unless(((string) config('services.maintenance.key')) !== '' && hash_equals((string) config('services.maintenance.key'), (string) $request->query('key', '')), 404);
     Artisan::call('config:clear');
     Artisan::call('route:clear');
     try {
@@ -69,11 +54,11 @@ Route::get('/force-migrate-7788', function () {
     } catch (\Exception $e) {
         return response()->json(['error' => $e->getMessage()]);
     }
-});
+})->middleware('throttle:5,1');
 
 // 🔗 STORAGE LINK + RECEIPTS FOLDER TOOL — run once to fix receipt 404s
-// Visit: https://api.fricalearn.com/api/storage-link-7788
-Route::get('/storage-link-7788', function () {
+Route::get('/storage-link-7788', function (Request $request) {
+    abort_unless(((string) config('services.maintenance.key')) !== '' && hash_equals((string) config('services.maintenance.key'), (string) $request->query('key', '')), 404);
     try {
         $results = [];
 
@@ -108,23 +93,28 @@ Route::get('/storage-link-7788', function () {
     } catch (\Exception $e) {
         return response()->json(['error' => $e->getMessage()]);
     }
-});
+})->middleware('throttle:5,1');
 
 /*
 |--------------------------------------------------------------------------
 | 🔓 Public Routes
 |--------------------------------------------------------------------------
 */
-Route::post('/contact', [AuthController::class, 'handleContactForm']);
+Route::post('/contact', [AuthController::class, 'handleContactForm'])->middleware('throttle:5,60'); // 5 per IP per hour
 Route::get('/ai/active-schedule', [AdminScheduleController::class, 'getActiveSchedule']);
 
 Route::prefix('auth')->group(function () {
-    // ── Rate limit: max 5 registration attempts per IP per minute ──
-    Route::middleware('throttle:5,1')->post('/register', [AuthController::class, 'register']);
-    Route::post('/login', [AuthController::class, 'login']);
-    Route::post('/forgot-password', [AuthController::class, 'forgotPassword']);
-    Route::post('/reset-password', [AuthController::class, 'resetPassword']);
-    Route::post('/resend-verification', [AuthController::class, 'resendVerification']);
+    // ── Register: bot blocker + max 5 signups per IP per HOUR ──
+    Route::post('/register', [AuthController::class, 'register'])
+        ->middleware([BlockSignupBots::class, 'throttle:5,60']);
+
+    // ── Login: max 10 attempts per IP per minute (slows password guessing) ──
+    Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
+
+    // ── Endpoints that send emails: rate-limited so they can't spam strangers ──
+    Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:5,60');
+    Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:10,60');
+    Route::post('/resend-verification', [AuthController::class, 'resendVerification'])->middleware('throttle:5,60');
 });
 
 // ── Email verification (signed URL — clicked from the parent's inbox) ──

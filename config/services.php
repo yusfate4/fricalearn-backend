@@ -44,4 +44,17 @@ return [
         'api_key' => env('OAK_API_KEY'),
     ],
 
+    // Cloudflare Turnstile (signup CAPTCHA). Keys live in .env only.
+    // Leave TURNSTILE_SECRET empty until the new Register page is live.
+    'turnstile' => [
+        'site_key' => env('TURNSTILE_SITE_KEY'),
+        'secret'   => env('TURNSTILE_SECRET'),
+    ],
+
+    // Key that unlocks the /force-migrate-7788 and /storage-link-7788 tools.
+    // Set MAINTENANCE_KEY in .env; when empty, those routes return 404.
+    'maintenance' => [
+        'key' => env('MAINTENANCE_KEY'),
+    ],
+
 ];
